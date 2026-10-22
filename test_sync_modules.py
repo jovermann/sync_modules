@@ -16,6 +16,19 @@ sync_modules = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(sync_modules)
 
 
+def new_options(**overrides):
+    values = dict(
+        project="owner/new_repo", dry_run=True, verbose=0,
+        list_existing_projects=False, limit=30, owner=None,
+        visibility="--private", description=None, homepage=None,
+        gitignore=None, license=None, add_readme=False,
+        disable_issues=False, disable_wiki=False, remote=None,
+        team=None, template=None,
+    )
+    values.update(overrides)
+    return argparse.Namespace(**values)
+
+
 class ConfigTests(unittest.TestCase):
     def test_missing_default_config_is_created(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -218,14 +231,7 @@ class CommandTests(unittest.TestCase):
         print_list.assert_called_once_with(["one"], Path("/workspace"))
 
     def test_new_dry_run_configures_upstream(self):
-        options = argparse.Namespace(
-            project="owner/new_repo", dry_run=True, verbose=0,
-            list_existing_projects=False, limit=30, owner=None,
-            visibility="--private", description=None, homepage=None,
-            gitignore=None, license=None, add_readme=False,
-            disable_issues=False, disable_wiki=False, remote=None,
-            team=None, template=None,
-        )
+        options = new_options()
         with tempfile.TemporaryDirectory() as workspace:
             with mock.patch.object(sync_modules, "run_command") as run:
                 sync_modules.run_new_command(options, workspace)
@@ -234,6 +240,81 @@ class CommandTests(unittest.TestCase):
                 run.call_args_list[0].args[0],
                 ["gh", "repo", "create", "owner/new_repo", "--private", "--clone"],
             )
+
+    def test_new_existing_project_initializes_git_without_adding_or_pushing(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            project = Path(workspace, "new_repo")
+            project.mkdir()
+            (project / "source.py").write_text("print('hello')\n")
+            options = new_options(dry_run=False)
+            original_run = sync_modules.run_command
+            commands = []
+
+            def run(args, **kwargs):
+                commands.append(args)
+                if args[:3] == ["gh", "repo", "create"]:
+                    return argparse.Namespace(returncode=0)
+                return original_run(args, **kwargs)
+
+            with (
+                mock.patch.object(sync_modules.shutil, "which", return_value="/usr/bin/gh"),
+                mock.patch.object(sync_modules, "run_command", side_effect=run),
+            ):
+                sync_modules.run_new_command(options, workspace)
+
+            self.assertEqual(
+                commands[2],
+                ["gh", "repo", "create", "owner/new_repo", "--private", "--source", str(project.resolve())],
+            )
+            self.assertEqual(commands[1], ["git", "init"])
+            self.assertFalse(any("add" in command or "push" in command for command in commands))
+            self.assertTrue((project / ".git").is_dir())
+            self.assertEqual(
+                subprocess.run(["git", "-C", project, "ls-files"], capture_output=True, text=True, check=True).stdout,
+                "",
+            )
+            self.assertEqual(
+                subprocess.run(["git", "-C", project, "rev-list", "--all"], capture_output=True, text=True, check=True).stdout,
+                "",
+            )
+
+    def test_new_existing_project_dry_run_prints_init_source_and_upstream(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            project = Path(workspace, "new_repo")
+            project.mkdir()
+            (project / "source.py").touch()
+            sync_modules.run_new_command(new_options(), workspace)
+            self.assertFalse((project / ".git").exists())
+        output = self.stdout.getvalue()
+        self.assertIn("git init", output)
+        self.assertIn("--source", output)
+        self.assertNotIn("--clone", output)
+        self.assertNotIn("--push", output)
+        self.assertIn("branch.main.remote origin", output)
+
+    def test_new_rejects_project_already_under_git_control(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            project = Path(workspace, "new_repo")
+            project.mkdir()
+            subprocess.run(["git", "init", "-q", project], check=True)
+            with self.assertRaisesRegex(RuntimeError, "already under Git control"):
+                sync_modules.run_new_command(new_options(), workspace)
+
+    def test_new_rejects_project_inside_git_workspace(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            subprocess.run(["git", "init", "-q", workspace], check=True)
+            project = Path(workspace, "new_repo")
+            project.mkdir()
+            with self.assertRaisesRegex(RuntimeError, "already under Git control"):
+                sync_modules.run_new_command(new_options(), workspace)
+            self.assertFalse((project / ".git").exists())
+
+    def test_new_rejects_existing_project_with_remote_content_options(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            Path(workspace, "new_repo").mkdir()
+            with self.assertRaisesRegex(RuntimeError, "empty remote"):
+                sync_modules.run_new_command(new_options(add_readme=True), workspace)
+            self.assertFalse(Path(workspace, "new_repo", ".git").exists())
 
     def test_command_formatting_accepts_path_objects(self):
         sync_modules.print_command(["git", "status"], cwd=Path("/workspace"))

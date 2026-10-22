@@ -288,12 +288,26 @@ def run_new_command(options, default_workspace):
                 print(f"Inferred owner '{owner}' from remote '{remote.url}'.")
     full_name = options.project if "/" in options.project or not owner else f"{owner}/{options.project}"
     clone_dir = work_dir / full_name.rsplit("/", 1)[-1]
-    if clone_dir.exists():
-        raise RuntimeError(f"Clone target already exists: '{clone_dir}'.")
+    local_project = clone_dir.exists()
+    if local_project:
+        if clone_dir.is_symlink() or not clone_dir.is_dir():
+            raise RuntimeError(f"Project path is not a directory: '{clone_dir}'.")
+        git_repo = run_command(
+            ["git", "-C", clone_dir, "rev-parse", "--git-dir"],
+            capture=True, check=False,
+        )
+        if git_repo.returncode == 0:
+            raise RuntimeError(f"Project is already under Git control: '{clone_dir}'.")
+        if options.gitignore or options.license or options.add_readme or options.template:
+            raise RuntimeError("An existing project requires an empty remote; omit --gitignore, --license, --add-readme, and --template.")
     if shutil.which("gh") is None and not options.dry_run:
         raise RuntimeError("Cannot create repository because 'gh' is not installed.")
 
-    command = ["gh", "repo", "create", full_name, options.visibility, "--clone"]
+    command = ["gh", "repo", "create", full_name, options.visibility]
+    if local_project:
+        command.extend(["--source", str(clone_dir)])
+    else:
+        command.append("--clone")
     for value, flag in (
         (options.description, "--description"), (options.homepage, "--homepage"),
         (options.gitignore, "--gitignore"), (options.license, "--license"),
@@ -310,6 +324,8 @@ def run_new_command(options, default_workspace):
             command.append(flag)
     if options.dry_run and not owner and "/" not in options.project:
         print("No owner inferred; gh will use the authenticated account default.")
+    if local_project:
+        run_command(["git", "init"], cwd=clone_dir, dry_run=options.dry_run)
     if options.verbose and not options.dry_run:
         print_command(command, cwd=work_dir)
     run_command(command, cwd=work_dir, dry_run=options.dry_run)
@@ -769,7 +785,7 @@ def parse_arguments():
         description="List sibling GitHub repositories and their local state.",
     )
 
-    new_parser = subparsers.add_parser("new", help="Create and clone a new GitHub repository.")
+    new_parser = subparsers.add_parser("new", help="Create a GitHub repository and clone or attach a local project.")
     new_parser.add_argument("project", help="Repository name, or OWNER/REPO.")
     new_parser.add_argument("-n", "--dry-run", action="store_true", help="Print commands without making changes.")
     new_parser.add_argument("-l", "--list-existing-projects", action="store_true", help="Search repositories instead of creating one.")
@@ -787,7 +803,7 @@ def parse_arguments():
     new_parser.add_argument("--add-readme", action="store_true")
     new_parser.add_argument("--disable-issues", action="store_true")
     new_parser.add_argument("--disable-wiki", action="store_true")
-    new_parser.add_argument("--remote", help="Remote name for the clone.")
+    new_parser.add_argument("--remote", help="Remote name for the clone or existing project.")
     new_parser.add_argument("--team", help="Organization team to grant access.")
     new_parser.add_argument("-t", "--template", help="Template repository.")
     for command in subparsers._choices_actions:

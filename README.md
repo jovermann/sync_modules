@@ -63,6 +63,13 @@ Create a new GitHub project and clone it into the current workspace:
 sync_modules.py new my_new_tool
 ```
 
+If a directory named `my_new_tool` already exists in the workspace and is not
+under Git control, `new` initializes Git there and attaches the newly created,
+empty GitHub repository as its remote. Existing files remain untracked. The
+command does not add, commit, or push them. Options that would populate the
+remote (`--gitignore`, `--license`, `--add-readme`, and `--template`) are not
+accepted for an existing local project.
+
 The new repository's initial branch is configured to track the matching branch
 on `origin`, including when the remote repository is still empty. After the
 first commit, a plain `git push` creates and updates the remote branch; no
