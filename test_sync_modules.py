@@ -29,52 +29,6 @@ def new_options(**overrides):
     return argparse.Namespace(**values)
 
 
-class ConfigTests(unittest.TestCase):
-    def test_missing_default_config_is_created(self):
-        with tempfile.TemporaryDirectory() as directory:
-            config_path = Path(directory, ".sync_modules.toml")
-            with mock.patch.object(sync_modules, "DEFAULT_CONFIG", config_path):
-                config = sync_modules.load_config(config_path)
-            self.assertEqual(config["workspace"], "github")
-            self.assertEqual(config["jobs"], 0)
-            self.assertIn("cpp", config["extensions"])
-            self.assertIn(".venv", config["exclude"])
-            self.assertEqual(
-                config_path.read_text(), sync_modules.DEFAULT_CONFIG_CONTENT
-            )
-
-    def test_missing_custom_config_is_not_created(self):
-        with tempfile.TemporaryDirectory() as directory:
-            config_path = Path(directory, "custom.toml")
-            with self.assertRaisesRegex(RuntimeError, "Cannot load config"):
-                sync_modules.load_config(config_path)
-            self.assertFalse(config_path.exists())
-
-    def test_default_config_is_valid(self):
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".toml") as config_file:
-            config_file.write(
-                'workspace = "github"\njobs = 0\n'
-                'extensions = ["c", "py"]\n'
-                'exclude = ["old", "keep"]\n'
-            )
-            config_file.flush()
-            config = sync_modules.load_config(config_file.name)
-        self.assertEqual(config["workspace"], "github")
-        self.assertIn("old", config["exclude"])
-        self.assertIn("py", config["extensions"])
-
-    def test_config_rejects_non_string_exclusion(self):
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".toml") as config_file:
-            config_file.write(
-                'workspace = ".."\njobs = 1\n'
-                'extensions = ["py"]\n'
-                'exclude = [1]\n'
-            )
-            config_file.flush()
-            with self.assertRaisesRegex(RuntimeError, "exclude"):
-                sync_modules.load_config(config_file.name)
-
-
 class CommandTests(unittest.TestCase):
     def setUp(self):
         self.stdout = io.StringIO()
@@ -98,6 +52,17 @@ class CommandTests(unittest.TestCase):
             "--untracked-files=no",
         ], check=False)
 
+    def test_source_settings_are_builtin(self):
+        self.assertIn("rs", sync_modules.SOURCE_EXTENSIONS)
+        for name in (".build", "target", "main.rs", "lib.rs", "package-app.sh"):
+            self.assertIn(name, sync_modules.EXCLUDED_NAMES)
+
+    def test_config_and_workspace_flags_are_not_accepted(self):
+        for flag in ("--config", "--workspace"):
+            with mock.patch("sys.argv", ["sync_modules.py", flag, "unused", "status"]):
+                with self.assertRaises(SystemExit):
+                    sync_modules.parse_arguments()
+
     def test_git_status_propagates_failure(self):
         completed = argparse.Namespace(returncode=1)
         with mock.patch.object(sync_modules, "run_command", return_value=completed):
@@ -107,23 +72,17 @@ class CommandTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Unsupported Git operation"):
             sync_modules.run_git_operation("unknown", [])
 
-    def test_main_passes_scanned_projects_directly_to_git_operation(self):
-        options = argparse.Namespace(
-            config="/config", workspace=None, command="pull", verbose=0
-        )
-        config = {
-            "workspace": "/workspace", "jobs": 1,
-            "extensions": ["py"], "exclude": ["old"],
-        }
+    def test_main_passes_git_projects_directly_to_git_operation(self):
+        options = argparse.Namespace(command="pull", verbose=0)
         with (
-            mock.patch.object(sync_modules, "load_config", return_value=config),
+            mock.patch.object(sync_modules.Path, "cwd", return_value=Path("/workspace")),
             mock.patch.object(sync_modules, "parse_arguments", return_value=options),
-            mock.patch.object(sync_modules, "get_projects", return_value=["one", "two"]) as discover,
+            mock.patch.object(sync_modules, "get_git_projects", return_value=["one", "two"]) as discover,
             mock.patch.object(sync_modules, "get_repository_roots", return_value=["/repo/one", "/repo/two"]) as roots,
             mock.patch.object(sync_modules, "run_git_operation", return_value=0) as git_operation,
         ):
             self.assertEqual(sync_modules.main(), 0)
-        discover.assert_called_once_with(Path("/workspace"), ["py"], ["old"])
+        discover.assert_called_once_with(Path("/workspace"), sync_modules.EXCLUDED_NAMES)
         roots.assert_called_once_with([Path("/workspace/one"), Path("/workspace/two")])
         git_operation.assert_called_once_with("pull", ["/repo/one", "/repo/two"])
 
@@ -155,15 +114,10 @@ class CommandTests(unittest.TestCase):
 
     def test_clone_rejects_project_combined_with_list(self):
         options = argparse.Namespace(
-            config="/config", workspace=None, command="clone", verbose=0,
+            command="clone", verbose=0,
             project="target", list=True, all=False,
         )
-        config = {
-            "workspace": "/workspace", "jobs": 1,
-            "extensions": ["py"], "exclude": [],
-        }
         with (
-            mock.patch.object(sync_modules, "load_config", return_value=config),
             mock.patch.object(sync_modules, "parse_arguments", return_value=options),
             mock.patch.object(sync_modules, "run_clone_command") as clone,
         ):
@@ -338,7 +292,19 @@ class CommandTests(unittest.TestCase):
             sync_modules.run_project_commands("unit-test", ["one", "two"], "/workspace", 8)
         executor.assert_called_once_with(max_workers=1)
 
-    def test_project_discovery_supports_all_extensions_and_exclusions(self):
+    def test_build_selects_makefile_project_with_only_excluded_rust_files(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            project = Path(workspace, "macmail")
+            (project / "src").mkdir(parents=True)
+            (project / "src" / "main.rs").touch()
+            (project / "src" / "lib.rs").touch()
+            (project / "Makefile").touch()
+            options = argparse.Namespace(command="build")
+            with mock.patch.object(sync_modules, "run_project_commands", return_value=0) as run:
+                self.assertEqual(sync_modules.run_workspace_command(options, Path(workspace)), 0)
+            run.assert_called_once_with("build", ["macmail"], Path(workspace), mock.ANY)
+
+    def test_workspace_discovery_is_sorted_and_excludes_named_directories(self):
         with tempfile.TemporaryDirectory() as workspace:
             Path(workspace, "cpp", "src").mkdir(parents=True)
             Path(workspace, "cpp", "src", "module.cpp").touch()
@@ -349,8 +315,78 @@ class CommandTests(unittest.TestCase):
             Path(workspace, "old").mkdir()
             Path(workspace, "old", "module.py").touch()
             self.assertEqual(
-                sync_modules.get_projects(workspace, ["cpp", "py"], ["old"]),
-                ["cpp", "python"],
+                sync_modules.get_workspace_projects(workspace, ["old"]),
+                ["cpp", "ignored", "python"],
+            )
+
+    def test_git_project_discovery_includes_rust_and_sorts_repositories(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            for name in ("zeta", "macmail", "old"):
+                Path(workspace, name, ".git").mkdir(parents=True)
+            Path(workspace, "macmail", "main.rs").touch()
+            self.assertEqual(
+                sync_modules.get_git_projects(workspace, ["old"]),
+                ["macmail", "zeta"],
+            )
+
+    def test_collect_files_uses_alphabetical_project_and_file_order(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            for project, names in (("zeta", ("b.py", "a.py")), ("alpha", ("d.py", "c.py"))):
+                directory = Path(workspace, project)
+                directory.mkdir()
+                for name in names:
+                    (directory / name).write_text(name)
+            files = sync_modules.collect_files(
+                [Path(workspace, "zeta"), Path(workspace, "alpha")],
+                ["py"], "", [],
+            )
+            self.assertEqual(
+                [(file.path.parent.name, file.path.name) for file in files],
+                [("alpha", "c.py"), ("alpha", "d.py"), ("zeta", "a.py"), ("zeta", "b.py")],
+            )
+
+    def test_build_directory_is_excluded_from_project_and_file_scans(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            build_file = Path(workspace, "generated", ".build", "nested", "module.rs")
+            build_file.parent.mkdir(parents=True)
+            build_file.write_text("generated")
+            source_file = Path(workspace, "source", "module.rs")
+            source_file.parent.mkdir()
+            source_file.write_text("source")
+            self.assertEqual(
+                sync_modules.get_workspace_projects(workspace, [".build"]),
+                ["generated", "source"],
+            )
+            files = sync_modules.collect_files(
+                [build_file.parents[2], source_file.parent], ["rs"], "", [".build"]
+            )
+            self.assertEqual([file.path for file in files], [source_file])
+
+    def test_rust_exclusions_preserve_other_files_in_tests_directories(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            paths = (
+                ("source", "src", "module.rs"),
+                ("source", "src", "main.rs"),
+                ("source", "src", "lib.rs"),
+                ("source", "target", "module.rs"),
+                ("source", "tests", "module.rs"),
+                ("source", "tests", "nested", "module.rs"),
+                ("source", "tests", "helper.py"),
+                ("source", "Scripts", "package-app.sh"),
+                ("only_tests", "tests", "module.rs"),
+            )
+            for parts in paths:
+                file = Path(workspace, *parts)
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text("content")
+            excluded = ["target", "main.rs", "lib.rs", "package-app.sh"]
+            files = sync_modules.collect_files(
+                [Path(workspace, project) for project in sync_modules.get_workspace_projects(workspace, excluded)],
+                ["rs", "py"], "", excluded
+            )
+            self.assertEqual(
+                [file.path.relative_to(workspace).parts for file in files],
+                [("source", "src", "module.rs"), ("source", "tests", "helper.py")],
             )
 
     def test_variant_analysis_selects_newest_copy(self):
@@ -386,6 +422,96 @@ class CommandTests(unittest.TestCase):
             with mock.patch.object(sync_modules, "check_git_clean_for_file") as check:
                 self.assertEqual(sync_modules.run_sync_operation(options), 0)
             check.assert_not_called()
+
+    def test_sync_check_rejects_untracked_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(["git", "init", "-q", directory], check=True)
+            target = Path(directory, "module.py")
+            target.write_text("untracked")
+            clean, message = sync_modules.check_git_clean_for_file(sync_modules.SharedFile.load(target))
+            self.assertFalse(clean)
+            self.assertIn("not tracked", message)
+
+    def test_sync_check_rejects_ignored_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(["git", "init", "-q", directory], check=True)
+            Path(directory, ".gitignore").write_text("module.py\n")
+            target = Path(directory, "module.py")
+            target.write_text("ignored")
+            clean, message = sync_modules.check_git_clean_for_file(sync_modules.SharedFile.load(target))
+            self.assertFalse(clean)
+            self.assertIn("not tracked", message)
+
+    def test_commit_candidates_exclude_unrelated_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(["git", "init", "-q", directory], check=True)
+            for name in ("module.py", "unique.py", "README.md", "main.rs", "tests/module.rs"):
+                path = Path(directory, name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("original")
+            subprocess.run(["git", "-C", directory, "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", directory, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                 "commit", "-q", "-m", "initial"], check=True,
+            )
+            for name in ("module.py", "unique.py", "README.md", "main.rs", "tests/module.rs"):
+                Path(directory, name).write_text("changed")
+            subprocess.run(["git", "-C", directory, "add", "README.md"], check=True)
+            self.assertEqual(sync_modules.get_modified_sync_paths(directory, {"module.py"}), ["module.py"])
+
+    def test_shared_sync_names_require_more_than_one_project(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for project, names in (("one", ("module.py", "unique.py")), ("two", ("module.py",))):
+                root = Path(directory, project)
+                root.mkdir()
+                for name in names:
+                    (root / name).write_text("source")
+            self.assertEqual(
+                sync_modules.get_shared_sync_names([Path(directory, "one"), Path(directory, "two")]),
+                {"module.py"},
+            )
+
+    def test_commit_leaves_unrelated_staged_changes_alone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(["git", "init", "-q", directory], check=True)
+            subprocess.run(["git", "-C", directory, "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", directory, "config", "user.email", "test@example.com"], check=True)
+            for name in ("module.py", "README.md"):
+                Path(directory, name).write_text("original")
+            subprocess.run(["git", "-C", directory, "add", "."], check=True)
+            subprocess.run(["git", "-C", directory, "commit", "-q", "-m", "initial"], check=True)
+            for name in ("module.py", "README.md"):
+                Path(directory, name).write_text("changed")
+            subprocess.run(["git", "-C", directory, "add", "README.md"], check=True)
+            editor = Path(directory, "editor.sh")
+            editor.write_text('#!/bin/sh\nprintf "sync changes\\n" > "$1"\n')
+            editor.chmod(0o755)
+            with mock.patch.dict(os.environ, {"GIT_EDITOR": str(editor)}):
+                self.assertEqual(sync_modules.run_git_operation("commit", [directory], {"module.py"}), 0)
+            status = subprocess.run(
+                ["git", "-C", directory, "status", "--porcelain"],
+                capture_output=True, text=True, check=True,
+            ).stdout
+            self.assertIn("M  README.md", status)
+            self.assertNotIn("module.py", status)
+
+    def test_git_diff_includes_staged_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(["git", "init", "-q", directory], check=True)
+            path = Path(directory, "module.py")
+            path.write_text("original")
+            subprocess.run(["git", "-C", directory, "add", "module.py"], check=True)
+            subprocess.run(
+                ["git", "-C", directory, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                 "commit", "-q", "-m", "initial"], check=True,
+            )
+            path.write_text("staged")
+            subprocess.run(["git", "-C", directory, "add", "module.py"], check=True)
+            result = subprocess.run(
+                ["git", "-C", directory, *sync_modules.GIT_COMMANDS["git-diff"]],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn("+staged", result.stdout)
 
 
 if __name__ == "__main__":

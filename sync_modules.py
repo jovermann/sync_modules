@@ -14,7 +14,6 @@ import re
 import shlex
 import datetime
 import hashlib
-import importlib.util
 import difflib
 import shutil
 import subprocess
@@ -23,35 +22,20 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_CONFIG = Path.home() / ".sync_modules.toml"
-DEFAULT_CONFIG_CONTENT = '''workspace = "github"
-jobs = 0
-
-extensions = ["c", "h", "cpp", "hpp", "cxx", "hxx", "py", "sh"]
-
-exclude = [
+SOURCE_EXTENSIONS = ("c", "h", "cpp", "hpp", "cxx", "hxx", "py", "rs", "sh")
+EXCLUDED_NAMES = (
     "streplace_0.9",
     "old",
     "other",
     "test_basic.py",
+    "main.rs",
+    "lib.rs",
+    "package-app.sh",
     "keep",
+    ".build",
     ".venv",
-]
-'''
-
-# Load the local copy explicitly, avoiding a similarly named third-party
-# package from the Python environment. sync_modules.py keeps this copy in sync
-# with the other shared-module copies.
-TOML_PATH = SCRIPT_DIR / "toml.py"
-TOML_SPEC = importlib.util.spec_from_file_location("netview_toml", TOML_PATH)
-if TOML_SPEC is None or TOML_SPEC.loader is None:
-    raise SystemExit(f"Cannot load shared TOML module at {TOML_PATH}")
-toml = importlib.util.module_from_spec(TOML_SPEC)
-try:
-    TOML_SPEC.loader.exec_module(toml)
-except FileNotFoundError as exc:
-    raise SystemExit(f"Cannot find shared TOML module at {TOML_PATH}") from exc
+    "target",
+)
 
 class Remote:
     """Parsed GitHub remote URL."""
@@ -117,7 +101,7 @@ def get_remote_url(repo_dir):
     remote_names = ["origin"]
     remotes = run_command(["git", "-C", repo_dir, "remote"], capture=True, check=False)
     if remotes.returncode == 0:
-        remote_names.extend(name for name in remotes.stdout.splitlines() if name and name != "origin")
+        remote_names.extend(sorted(name for name in remotes.stdout.splitlines() if name and name != "origin"))
     for remote_name in remote_names:
         result = run_command(
             ["git", "-C", repo_dir, "remote", "get-url", remote_name],
@@ -361,7 +345,10 @@ class FileVariant:
 
     @property
     def files(self):
-        return [file for files in self.files_by_content.values() for file in files]
+        return sorted(
+            (file for files in self.files_by_content.values() for file in files),
+            key=lambda file: file.path,
+        )
 
 
 def add_file(files, path, accepted_extensions, filename_filter):
@@ -375,24 +362,46 @@ def add_file(files, path, accepted_extensions, filename_filter):
     files.append(SharedFile.load(path))
 
 
+def is_sync_source_file(name, relative_dirs, accepted_extensions, excluded_names):
+    """Check whether a source file is eligible for shared-file comparison."""
+    extension = Path(name).suffix.lstrip(".")
+    return (
+        name not in excluded_names
+        and extension in accepted_extensions
+        and not (extension == "rs" and "tests" in relative_dirs)
+    )
+
+
 def add_dir(files, path, accepted_extensions, filename_filter, excluded_names):
     """Add accepted files below a directory recursively."""
+    ignored_dirs = {".git", ".svn", "__pycache__", "build", *excluded_names}
     for walk_path, walk_dirs, walk_files in os.walk(path):
-        walk_dirs[:] = [d for d in walk_dirs if d not in excluded_names]
-        for f in walk_files:
-            if f in excluded_names:
-                continue
-            add_file(files, Path(walk_path) / f, accepted_extensions, filename_filter)
+        walk_dirs[:] = sorted(d for d in walk_dirs if d not in ignored_dirs and not d.startswith("."))
+        relative_dirs = Path(walk_path).relative_to(path).parts
+        for f in sorted(walk_files):
+            if is_sync_source_file(f, relative_dirs, accepted_extensions, excluded_names):
+                add_file(files, Path(walk_path) / f, accepted_extensions, filename_filter)
 
 
 def collect_files(project_paths, accepted_extensions, filename_filter, excluded_names):
     """Collect accepted files from discovered project directories."""
     files = []
-    for path in map(Path, project_paths):
+    for path in sorted(map(Path, project_paths)):
         if not path.is_dir():
             raise RuntimeError(f"Discovered project path is not a directory: '{path}'")
         add_dir(files, path, accepted_extensions, filename_filter, excluded_names)
     return files
+
+
+def get_shared_sync_names(project_paths):
+    """Return source basenames present in more than one project."""
+    projects_by_name = {}
+    for project in sorted(project_paths):
+        for file in collect_files([project], SOURCE_EXTENSIONS, "", EXCLUDED_NAMES):
+            projects_by_name.setdefault(file.basename, set()).add(project)
+    return {
+        name for name, projects in projects_by_name.items() if len(projects) > 1
+    }
 
 
 def print_diff(file_a, file_b):
@@ -468,7 +477,10 @@ def report_variants(in_sync, variants):
     for variant in variants:
         hash_prefixes = get_unique_hash_prefixes(variant.files)
         print(f"File {variant.name} exists in {len(variant.files_by_content)} variants:")
-        for content, files in sorted(variant.files_by_content.items(), key=lambda item: len(item[0])):
+        for content, files in sorted(
+            variant.files_by_content.items(),
+            key=lambda item: min(file.path for file in item[1]),
+        ):
             for file in files:
                 date = datetime.datetime.fromtimestamp(
                     file.path.stat().st_mtime, tz=datetime.timezone.utc
@@ -486,7 +498,7 @@ def print_variant_diffs(variants):
         files_by_content = {}
         for file in variant.others:
             files_by_content.setdefault(file.content, []).append(file)
-        for files in files_by_content.values():
+        for files in sorted(files_by_content.values(), key=lambda files: min(file.path for file in files)):
             for file in files:
                 print(f"diff -u {file.path} {variant.newest.path}")
             print_diff(files[0], variant.newest)
@@ -515,7 +527,7 @@ def synchronize_variants(variants, check_git, verbose):
 def get_repository_roots(project_paths):
     """Resolve repository roots once for the scanned project paths."""
     roots = set()
-    for path in project_paths:
+    for path in sorted(project_paths):
         result = run_command(
             ["git", "-C", path, "rev-parse", "--show-toplevel"],
             capture=True,
@@ -525,16 +537,26 @@ def get_repository_roots(project_paths):
             roots.add(result.stdout.strip())
     return sorted(roots)
 
-def repo_has_modifications(repo_root):
-    """Return True if repo has tracked changes (staged or unstaged), ignoring untracked files."""
+def get_modified_sync_paths(repo_root, shared_names):
+    """List changed tracked sync files, excluding unrelated repository changes."""
     status = run_command(
-        ["git", "-C", repo_root, "status", "--porcelain", "--untracked-files=no"],
+        ["git", "-C", repo_root, "-c", "status.renames=false", "status",
+         "--porcelain=v1", "-z", "--untracked-files=no"],
         capture=True,
-        check=False,
     )
-    if status.returncode != 0:
-        return False
-    return bool(status.stdout.strip())
+    ignored_dirs = {".git", ".svn", "__pycache__", "build", *EXCLUDED_NAMES}
+    paths = []
+    for entry in status.stdout.split("\0"):
+        if not entry:
+            continue
+        path = Path(entry[3:])
+        if any(part in ignored_dirs or part.startswith(".") for part in path.parent.parts):
+            continue
+        if path.name in shared_names and is_sync_source_file(
+            path.name, path.parent.parts, SOURCE_EXTENSIONS, EXCLUDED_NAMES
+        ):
+            paths.append(str(path))
+    return sorted(paths)
 
 def get_last_commit_message(repo_root):
     """Return the last commit message for the repo.
@@ -559,8 +581,18 @@ def check_git_clean_for_file(file):
     )
     if result.returncode != 0:
         return (False, f"'{repo_dir}' is not in a git repo.")
-    repo_root = result.stdout.strip()
-    relpath = file.path.relative_to(repo_root)
+    repo_root = Path(result.stdout.strip()).resolve()
+    try:
+        relpath = file.path.resolve().relative_to(repo_root)
+    except ValueError:
+        return (False, f"File '{file.path}' resolves outside its git repository.")
+    tracked = run_command(
+        ["git", "-C", repo_root, "ls-files", "--error-unmatch", "--", relpath],
+        capture=True,
+        check=False,
+    )
+    if tracked.returncode != 0:
+        return (False, f"File '{file.path}' is not tracked by git.")
     status = run_command(
         [
             "git",
@@ -568,7 +600,7 @@ def check_git_clean_for_file(file):
             repo_root,
             "status",
             "--porcelain",
-            "--untracked-files=no",
+            "--untracked-files=all",
             "--",
             relpath,
         ],
@@ -581,36 +613,27 @@ def check_git_clean_for_file(file):
         return (False, f"File '{file.path}' has local changes.")
     return (True, "")
 
-def get_projects(workspace, accepted_extensions, excluded_names):
-    """Return immediate child projects containing accepted source files."""
-    projects = []
+def get_workspace_projects(workspace, excluded_names):
+    """Return sorted immediate child directories eligible as projects."""
     workspace = Path(workspace)
-    accepted_extensions = {extension.lstrip(".") for extension in accepted_extensions}
     ignored = {".git", ".svn", "__pycache__", "build", *excluded_names}
     try:
         children = sorted(workspace.iterdir(), key=lambda path: path.name)
-    except OSError as e:
-        raise RuntimeError(f"Cannot scan workspace '{workspace}': {e}")
-    for child in children:
-        if (
-            not child.is_dir()
-            or child.name.startswith(".")
-            or child.name in ignored
-        ):
-            continue
-        found = False
-        for _, dirs, files in os.walk(child):
-            dirs[:] = [name for name in dirs if name not in ignored and not name.startswith(".")]
-            if any(
-                name not in ignored
-                and Path(name).suffix.lstrip(".") in accepted_extensions
-                for name in files
-            ):
-                found = True
-                break
-        if found:
-            projects.append(child.name)
-    return projects
+    except OSError as exc:
+        raise RuntimeError(f"Cannot scan workspace '{workspace}': {exc}") from exc
+    return [
+        child.name for child in children
+        if child.is_dir() and not child.name.startswith(".") and child.name not in ignored
+    ]
+
+
+def get_git_projects(workspace, excluded_names):
+    """Return sorted immediate child repositories regardless of source language."""
+    workspace = Path(workspace)
+    return [
+        project for project in get_workspace_projects(workspace, excluded_names)
+        if (workspace / project / ".git").exists()
+    ]
 
 
 def run_sync_operation(options):
@@ -638,7 +661,7 @@ def run_sync_operation(options):
 def run_git_for_repositories(repo_roots, git_args):
     """Run the same Git command in each repository and aggregate failures."""
     return_code = 0
-    for repo_root in repo_roots:
+    for repo_root in sorted(repo_roots):
         print(f"Running git {' '.join(git_args)} in {repo_root}")
         result = run_command(["git", "-C", repo_root, *git_args], check=False)
         if result.returncode != 0:
@@ -648,28 +671,32 @@ def run_git_for_repositories(repo_roots, git_args):
 
 GIT_COMMANDS = {
     "git-status": ["status", "--short", "--branch", "--untracked-files=no"],
-    "git-diff": ["--no-pager", "diff"],
+    "git-diff": ["--no-pager", "diff", "HEAD"],
     "pull": ["pull", "--rebase"],
     "push": ["push"],
 }
 
 
-def run_git_operation(command, repo_roots):
+def run_git_operation(command, repo_roots, shared_names=None):
     """Run one Git maintenance command on precomputed repositories."""
     if command in GIT_COMMANDS:
         return run_git_for_repositories(repo_roots, GIT_COMMANDS[command])
     if command != "commit":
         raise RuntimeError(f"Unsupported Git operation: {command}")
+    if shared_names is None:
+        raise RuntimeError("Commit requires the shared source file names.")
 
     commit_message_file = None
     try:
-        for repo_root in repo_roots:
-            if not repo_has_modifications(repo_root):
-                print(f"Skipping commit in {repo_root} (no modifications)")
+        for repo_root in sorted(repo_roots):
+            paths = get_modified_sync_paths(repo_root, shared_names)
+            if not paths:
+                print(f"Skipping commit in {repo_root} (no changed sync files)")
                 continue
-            print(f"Running git commit -a in {repo_root}")
+            print(f"Running git commit for {', '.join(paths)} in {repo_root}")
+            command = ["git", "-C", repo_root, "commit", "--only"]
             if commit_message_file is None:
-                result = run_command(["git", "-C", repo_root, "commit", "-a"], check=False)
+                result = run_command([*command, "--", *paths], check=False)
                 if result.returncode != 0:
                     return 1
                 commit_message = get_last_commit_message(repo_root)
@@ -680,7 +707,7 @@ def run_git_operation(command, repo_roots):
                     tmp.write(commit_message)
                     commit_message_file = tmp.name
             elif run_command(
-                ["git", "-C", repo_root, "commit", "-a", "-F", commit_message_file],
+                [*command, "-F", commit_message_file, "--", *paths],
                 check=False,
             ).returncode != 0:
                 return 1
@@ -690,42 +717,11 @@ def run_git_operation(command, repo_roots):
     return 0
 
 
-def load_config(path):
-    """Load and validate persistent command defaults."""
-    path = Path(path)
-    if path == DEFAULT_CONFIG and not path.exists():
-        try:
-            with path.open("x", encoding="utf-8") as config_file:
-                config_file.write(DEFAULT_CONFIG_CONTENT)
-            print(f"Created default config '{path}'.", file=sys.stderr)
-        except FileExistsError:
-            # Another invocation created it after the existence check.
-            pass
-        except OSError as exc:
-            raise RuntimeError(f"Cannot create default config '{path}': {exc}") from exc
-    try:
-        with open(path, "rb") as config_file:
-            config = toml.load(config_file)
-    except (OSError, toml.TOMLDecodeError) as exc:
-        raise RuntimeError(f"Cannot load config '{path}': {exc}") from exc
-    required_lists = (
-        "extensions", "exclude",
-    )
-    for key in required_lists:
-        if not isinstance(config.get(key), list) or not all(isinstance(item, str) for item in config[key]):
-            raise RuntimeError(f"Config option '{key}' must be an array of strings")
-    if not isinstance(config.get("workspace"), str):
-        raise RuntimeError("Config option 'workspace' must be a string")
-    if not isinstance(config.get("jobs"), int) or config["jobs"] < 0:
-        raise RuntimeError("Config option 'jobs' must be a non-negative integer")
-    return config
-
-
 def run_project_commands(command, projects, workspace, jobs):
     """Run a maintenance command for each selected project."""
     target = {"build": None, "unit-test": "unit_test", "clean": "clean"}[command]
     commands = []
-    for project in projects:
+    for project in sorted(projects):
         argv = ["make"]
         if command in ("unit-test", "clean"):
             argv += ["-j", str(jobs)]
@@ -749,8 +745,6 @@ def parse_arguments():
         description="Synchronize shared modules and maintain their projects.",
         formatter_class=argparse.RawTextHelpFormatter,
     )
-    parser.add_argument("--config", default=str(DEFAULT_CONFIG), help="TOML config file (default: %(default)s).")
-    parser.add_argument("--workspace", help="Override the workspace from the config file.")
     parser.add_argument("-v", "--verbose", action="count", default=0, help="Increase verbosity.")
     subparsers = parser.add_subparsers(dest="command", required=True)
     help_text = {
@@ -819,17 +813,9 @@ def parse_arguments():
     return parser.parse_args()
 
 
-def resolve_workspace(options, config):
-    """Resolve the configured or command-line workspace path."""
-    workspace = Path(options.workspace or config["workspace"])
-    if not workspace.is_absolute():
-        workspace = Path(options.config).resolve().parent / workspace
-    return workspace.resolve()
-
-
-def run_workspace_command(options, config, workspace):
+def run_workspace_command(options, workspace):
     """Discover projects and dispatch one workspace command."""
-    jobs = config["jobs"] or (os.cpu_count() or 1)
+    jobs = os.cpu_count() or 1
     if options.command == "clone":
         if not options.list and not options.all and not options.project:
             raise RuntimeError("Specify PROJECT, --list, or --all.")
@@ -844,7 +830,10 @@ def run_workspace_command(options, config, workspace):
         run_new_command(options, workspace)
         return 0
 
-    projects = get_projects(workspace, config["extensions"], config["exclude"])
+    if options.command in ("commit", *GIT_COMMANDS):
+        projects = get_git_projects(workspace, EXCLUDED_NAMES)
+    else:
+        projects = get_workspace_projects(workspace, EXCLUDED_NAMES)
     project_paths = [workspace / project for project in projects]
     if options.command in ("build", "unit-test", "clean"):
         build_projects = [
@@ -853,14 +842,18 @@ def run_workspace_command(options, config, workspace):
         ]
         return run_project_commands(options.command, build_projects, workspace, jobs)
     if options.command in ("commit", *GIT_COMMANDS):
-        return run_git_operation(options.command, get_repository_roots(project_paths))
+        repo_roots = get_repository_roots(project_paths)
+        if options.command == "commit":
+            shared_names = get_shared_sync_names(project_paths)
+            return run_git_operation(options.command, repo_roots, shared_names)
+        return run_git_operation(options.command, repo_roots)
 
     operation = argparse.Namespace(
         project_paths=project_paths,
         command=options.command,
-        extensions=config["extensions"],
+        extensions=SOURCE_EXTENSIONS,
         filter=options.filter,
-        exclude=config["exclude"],
+        exclude=EXCLUDED_NAMES,
         no_git_check=getattr(options, "no_git_check", False),
         verbose=options.verbose,
     )
@@ -870,9 +863,7 @@ def run_workspace_command(options, config, workspace):
 def main():
     options = parse_arguments()
     try:
-        config = load_config(options.config)
-        workspace = resolve_workspace(options, config)
-        return run_workspace_command(options, config, workspace)
+        return run_workspace_command(options, Path.cwd())
     except RuntimeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

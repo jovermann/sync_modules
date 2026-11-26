@@ -22,8 +22,8 @@ This tool was developed with the help of codex.
 
 ## Commands
 
-Run commands from any directory. The workspace is read from the default
-configuration file:
+Run commands from the directory containing your project folders. The current
+working directory is the workspace:
 
 ```sh
 sync_modules.py status
@@ -44,16 +44,20 @@ sync_modules.py unit-test
 sync_modules.py clean
 ```
 
-Local maintenance commands operate on projects discovered from the configured
-workspace. `clone` and `new` accept remote repository names. Use `--workspace`
-to temporarily override the workspace.
+Local maintenance commands operate on projects discovered under the current
+directory. `clone` and `new` accept remote repository names.
 
-Persistent settings are in `~/.sync_modules.toml`. On first use, the file is
-created automatically with useful defaults. It defines the workspace, parallel
-job count, source extensions, and exclusions used by every command.
-Projects containing a configured source extension are discovered automatically.
-A `jobs` value of `0` uses the available CPU count. Use `--config` to select a
-different configuration file.
+Source extensions and exclusions are set in `sync_modules.py`. The source
+extensions include Rust (`rs`). Git maintenance commands
+discover repositories independently of source extensions.
+Shared-file scans exclude `target` and `.build` directories, `main.rs`,
+`lib.rs`, and `package-app.sh` files, and Rust files inside `tests` directories.
+Projects containing a supported source extension are discovered automatically.
+Build commands use the available CPU count.
+`build`, `unit-test`, and `clean` select projects with a Makefile, regardless
+of their source file names. `git-diff` includes staged and unstaged tracked
+changes. `commit` commits only changed source files whose names occur in more
+than one project; other staged changes remain staged.
 
 ## Creating repositories
 
